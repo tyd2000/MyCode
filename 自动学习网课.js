@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动学习视频
 // @namespace    http://tampermonkey.net/
-// @version      1.0.2
+// @version      1.0.3
 // @description  在Chrome中安装Tampermonkey然后安装该脚本即可打开课程页面，脚本会自动完成学习任务，拦截进度上报并加速播放，无需理会弹窗的“倍速播放”
 // @author       t0ur1st
 // @match        https://www.gxela.gov.cn/watch*
@@ -18,9 +18,9 @@
   const START_URL_PATTERN = /\/auth\/user\/study\/start/;
   const FAKE_PROGRESS = 100;
   const FAKE_THIS_TIME = 60;
-  const PLAYBACK_RATE = 7;            // 真实倍速（内核执行），网站读到 1.0
-  const FAST_FORWARD_STEP = 20;        // 每次快进秒数，0=关闭大步跳转，避免 seeking
-  const FAST_FORWARD_INTERVAL = 100;  // 快进间隔 ms
+  const PLAYBACK_RATE = 7;
+  const FAST_FORWARD_STEP = 20;
+  const FAST_FORWARD_INTERVAL = 100;
 
   // ============ 1. 拦截原生弹窗 ============
   window.alert = function (message) {
@@ -32,7 +32,7 @@
   };
 
   // ============ 2. 移除自定义 DOM 弹窗 ============
-  const POPUP_TEXT = /不能倍速|倍速播放|禁止倍速|检测到倍速/;
+  const POPUP_TEXT = /不能倍速|倍速播放|禁止倍速|检测到倍速|未完整看完|不能快进/;
   const popupObserver = new MutationObserver((mutations) => {
     for (const m of mutations) {
       for (const node of m.addedNodes) {
@@ -50,12 +50,14 @@
       }
     }
   });
-  popupObserver.observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-  });
+  if (document.documentElement) {
+    popupObserver.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+    });
+  }
 
-  // ============ 3. 隐藏真实倍速（先保存原生 getter/setter） ============
+  // ============ 3. 隐藏真实倍速 ============
   let nativePlaybackRateGetter = null;
   let nativePlaybackRateSetter = null;
   try {
@@ -66,7 +68,7 @@
       nativePlaybackRateSetter = desc.set;
       Object.defineProperty(proto, 'playbackRate', {
         get: function () {
-          return 1.0; // 网站读到的永远是 1.0
+          return 1.0;
         },
         set: function (value) {
           console.log('[自动学习] 忽略网站设置 playbackRate =', value);
@@ -93,7 +95,6 @@
     return origAddEventListener.call(this, type, listener, options);
   };
 
-  // 拦截 onratechange / onseeking / onseeked 属性赋值
   ['onratechange', 'onseeking', 'onseeked'].forEach((prop) => {
     try {
       Object.defineProperty(HTMLMediaElement.prototype, prop, {
@@ -107,6 +108,60 @@
       });
     } catch (e) {}
   });
+
+  // ============ 4.5 拦截 timeupdate + 伪装 currentTime ============
+  let nativeCurrentTimeGetter = null;
+  let nativeCurrentTimeSetter = null;
+  try {
+    const proto = HTMLMediaElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, 'currentTime');
+    if (desc && desc.get && desc.set) {
+      nativeCurrentTimeGetter = desc.get;
+      nativeCurrentTimeSetter = desc.set;
+    }
+  } catch (e) {}
+
+  let fakeCurrentTime = 0;
+  let lastRealTime = 0;
+  try {
+    Object.defineProperty(HTMLMediaElement.prototype, 'currentTime', {
+      get: function () {
+        if (nativeCurrentTimeGetter) {
+          try {
+            const real = nativeCurrentTimeGetter.call(this);
+            if (Math.abs(real - lastRealTime) > 2) {
+              fakeCurrentTime = lastRealTime + 0.5;
+            } else {
+              fakeCurrentTime = real;
+              lastRealTime = real;
+            }
+            return fakeCurrentTime;
+          } catch (_) {}
+        }
+        return fakeCurrentTime;
+      },
+      set: function (value) {
+        if (nativeCurrentTimeSetter) {
+          try {
+            nativeCurrentTimeSetter.call(this, value);
+            lastRealTime = value;
+          } catch (_) {}
+        }
+      },
+      configurable: true,
+    });
+  } catch (e) {}
+
+  // 拦截 timeupdate：丢弃网站注册的监听器，保留脚本自己的
+  const origAddEventListener2 = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function (type, listener, options) {
+    if (this instanceof HTMLMediaElement && type === 'timeupdate') {
+      if (listener && !listener.__own) {
+        return;
+      }
+    }
+    return origAddEventListener2.call(this, type, listener, options);
+  };
 
   // ============ 5. 改写进度上报请求体 ============
   function getVideoDuration() {
@@ -234,7 +289,6 @@
 
     video.play().catch(() => {});
 
-    // 立即用原生 setter 设置真实倍速
     if (nativePlaybackRateSetter) {
       try {
         nativePlaybackRateSetter.call(video, PLAYBACK_RATE);
@@ -244,7 +298,6 @@
       }
     }
 
-    // 每秒确认倍速没被网站重置
     const timer = setInterval(() => {
       if (video.ended) {
         clearInterval(timer);
@@ -261,7 +314,6 @@
           }
         } catch (_) {}
       }
-      // 可选：温和补偿（默认 0 关闭）
       if (FAST_FORWARD_STEP > 0 && video.duration && isFinite(video.duration)) {
         const next = video.currentTime + FAST_FORWARD_STEP;
         if (next >= video.duration) {
@@ -272,7 +324,6 @@
       }
     }, FAST_FORWARD_INTERVAL);
 
-    // 结束时停在最后一帧并锁定
     ownAdd('ended', () => {
       video.__shouldStayAtEnd = true;
       clearInterval(timer);
@@ -282,7 +333,6 @@
       } catch (_) {}
     });
 
-    // 如果网站试图在结束后把 currentTime 重置回 0，立即拉回最后
     ownAdd('pause', () => {
       if (video.__shouldStayAtEnd) {
         try {
