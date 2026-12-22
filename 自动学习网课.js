@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         自动学习视频
 // @namespace    http://tampermonkey.net/
-// @version      1.0.4
-// @description  在Chrome中安装Tampermonkey然后安装该脚本即可打开课程页面，脚本会自动完成学习任务，拦截进度上报并加速播放，无需理会弹窗的“倍速播放”
+// @version      1.0.5
+// @description  在Chrome中安装Tampermonkey然后安装该脚本即可打开课程页面，点击播放后自动完成学习任务
 // @author       t0ur1st
 // @match        https://www.gxela.gov.cn/watch*
 // @grant        none
@@ -13,7 +13,6 @@
 (function () {
   'use strict';
 
-  // 防止脚本重复注入/重复执行
   if (window.__studyScriptLoaded) {
     console.log('[自动学习] 脚本已加载，跳过重复执行');
     return;
@@ -22,7 +21,6 @@
 
   // ============ 0. 配置 ============
   const SAVE_URL_PATTERN = /\/auth\/user\/study\/progress\/save/;
-  const START_URL_PATTERN = /\/auth\/user\/study\/start/;
   const FAKE_PROGRESS = 100;
   const FAKE_THIS_TIME = 60;
   const PLAYBACK_RATE = 7;
@@ -90,12 +88,24 @@
     console.warn('[自动学习] 无法重写 playbackRate', e);
   }
 
-  // ============ 4. 拦截快进/倍速检测事件 ============
+  // ============ 4. 保存原生 currentTime setter ============
+  let nativeCurrentTimeGetter = null;
+  let nativeCurrentTimeSetter = null;
+  try {
+    const proto = HTMLMediaElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, 'currentTime');
+    if (desc && desc.get && desc.set) {
+      nativeCurrentTimeGetter = desc.get;
+      nativeCurrentTimeSetter = desc.set;
+    }
+  } catch (e) {}
+
+  // ============ 4.1 拦截检测事件 + play/pause ============
   const origAddEventListener = EventTarget.prototype.addEventListener;
   EventTarget.prototype.addEventListener = function (type, listener, options) {
     if (
       this instanceof HTMLMediaElement &&
-      ['ratechange', 'seeking', 'seeked'].includes(type)
+      ['ratechange', 'seeking', 'seeked', 'timeupdate', 'play', 'pause'].includes(type)
     ) {
       if (listener && !listener.__own) {
         console.log(`[自动学习] 已阻止网站监听 video 的 ${type} 事件`);
@@ -105,7 +115,7 @@
     return origAddEventListener.call(this, type, listener, options);
   };
 
-  ['onratechange', 'onseeking', 'onseeked'].forEach((prop) => {
+  ['onratechange', 'onseeking', 'onseeked', 'ontimeupdate', 'onplay', 'onpause'].forEach((prop) => {
     try {
       Object.defineProperty(HTMLMediaElement.prototype, prop, {
         get: function () {
@@ -119,18 +129,7 @@
     } catch (e) {}
   });
 
-  // ============ 4.5 拦截 timeupdate + 伪装 currentTime ============
-  let nativeCurrentTimeGetter = null;
-  let nativeCurrentTimeSetter = null;
-  try {
-    const proto = HTMLMediaElement.prototype;
-    const desc = Object.getOwnPropertyDescriptor(proto, 'currentTime');
-    if (desc && desc.get && desc.set) {
-      nativeCurrentTimeGetter = desc.get;
-      nativeCurrentTimeSetter = desc.set;
-    }
-  } catch (e) {}
-
+  // ============ 4.2 伪装 currentTime：防止网站检测快进 ============
   let fakeCurrentTime = 0;
   let lastRealTime = 0;
   try {
@@ -162,15 +161,19 @@
     });
   } catch (e) {}
 
-  // 拦截 timeupdate：丢弃网站注册的监听器，保留脚本自己的
-  const origAddEventListener2 = EventTarget.prototype.addEventListener;
-  EventTarget.prototype.addEventListener = function (type, listener, options) {
-    if (this instanceof HTMLMediaElement && type === 'timeupdate') {
-      if (listener && !listener.__own) {
-        return;
-      }
+  // ============ 4.5 完成后阻止任何 play() 调用 ============
+  const origPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function () {
+    if (window.__studyDone) {
+      try {
+        this.pause();
+        if (nativeCurrentTimeSetter) {
+          nativeCurrentTimeSetter.call(this, this.duration);
+        }
+      } catch (_) {}
+      return Promise.resolve();
     }
-    return origAddEventListener2.call(this, type, listener, options);
+    return origPlay.call(this);
   };
 
   // ============ 5. 改写进度上报请求体 ============
@@ -271,9 +274,7 @@
             value: JSON.stringify(patched),
             configurable: true,
           });
-        } catch (e) {
-          console.warn('[自动学习] XHR 响应篡改失败', e);
-        }
+        } catch (e) {}
       });
     }
     return origSend.call(this, body);
@@ -313,13 +314,12 @@
           headers: response.headers,
         });
       } catch (e) {
-        console.warn('[自动学习] fetch 响应篡改失败', e);
         return response;
       }
     });
   };
 
-  // ============ 9. 加速播放（倍速 + 结束锁定） ============
+  // ============ 9. 点击播放后：倍速 + 逐步快进（不直接跳结尾） ============
   function accelerate(video) {
     if (video.__accelerated) return;
     video.__accelerated = true;
@@ -332,8 +332,7 @@
       origAddEventListener.call(video, type, fn, true);
     };
 
-    video.play().catch(() => {});
-
+    // 设置真实倍速
     if (nativePlaybackRateSetter) {
       try {
         nativePlaybackRateSetter.call(video, PLAYBACK_RATE);
@@ -343,12 +342,15 @@
       }
     }
 
+    // 每 100ms 确认倍速 + 逐步快进
     const timer = setInterval(() => {
-      if (video.ended) {
+      if (window.__studyDone || video.ended) {
         clearInterval(timer);
         return;
       }
       if (video.paused) return;
+
+      // 维持倍速
       if (nativePlaybackRateSetter) {
         try {
           const real = nativePlaybackRateGetter
@@ -359,17 +361,30 @@
           }
         } catch (_) {}
       }
+
+      // 逐步快进（用原生 setter，避免被伪装 getter 影响）
       if (FAST_FORWARD_STEP > 0 && video.duration && isFinite(video.duration)) {
-        const next = video.currentTime + FAST_FORWARD_STEP;
+        const cur = nativeCurrentTimeGetter
+          ? nativeCurrentTimeGetter.call(video)
+          : video.currentTime;
+        const next = cur + FAST_FORWARD_STEP;
         if (next >= video.duration) {
-          video.currentTime = video.duration;
+          if (nativeCurrentTimeSetter) {
+            nativeCurrentTimeSetter.call(video, video.duration);
+          } else {
+            video.currentTime = video.duration;
+          }
         } else {
-          video.currentTime = next;
+          if (nativeCurrentTimeSetter) {
+            nativeCurrentTimeSetter.call(video, next);
+          } else {
+            video.currentTime = next;
+          }
         }
       }
     }, FAST_FORWARD_INTERVAL);
 
-    // 结束只处理一次
+    // 自然播到结尾（ended 触发）
     ownAdd('ended', () => {
       if (video.__endedHandled) return;
       video.__endedHandled = true;
@@ -377,45 +392,56 @@
       video.__shouldStayAtEnd = true;
       clearInterval(timer);
       try {
-        video.currentTime = video.duration;
+        if (nativeCurrentTimeSetter) {
+          nativeCurrentTimeSetter.call(video, video.duration);
+        } else {
+          video.currentTime = video.duration;
+        }
         video.pause();
       } catch (_) {}
       console.log('[自动学习] 播放结束，停止所有上报');
     });
 
-    // pause 只处理一次，避免反复触发 ended
+    // 结束后被暂停，锁在最后
     ownAdd('pause', () => {
       if (video.__shouldStayAtEnd && !video.__pauseHandled) {
         video.__pauseHandled = true;
         try {
-          video.currentTime = video.duration;
+          if (nativeCurrentTimeSetter) {
+            nativeCurrentTimeSetter.call(video, video.duration);
+          } else {
+            video.currentTime = video.duration;
+          }
         } catch (_) {}
       }
     });
   }
 
-  // ============ 10. 防多视频同时播放检测 ============
+  // ============ 10. 监听点击播放 ============
+  function attachPlayStart(video) {
+    if (video.__playStartAttached) return;
+    video.__playStartAttached = true;
+
+    const onPlay = () => {
+      console.log('[自动学习] 检测到点击播放，开始加速');
+      accelerate(video);
+    };
+    onPlay.__own = true;
+    origAddEventListener.call(video, 'play', onPlay, { once: true });
+  }
+
   function scanVideos() {
     document.querySelectorAll('video').forEach((v) => {
       if (window.__studyDone) {
-        // 已完成，不再加速新出现的 video
         try {
           v.pause();
-          v.currentTime = v.duration;
+          if (nativeCurrentTimeSetter) {
+            nativeCurrentTimeSetter.call(v, v.duration);
+          }
         } catch (_) {}
         return;
       }
-      accelerate(v);
-      if (!v.__multiPlayHandlerAttached) {
-        v.__multiPlayHandlerAttached = true;
-        const playHandler = () => {
-          document.querySelectorAll('video').forEach((other) => {
-            if (other !== v && !other.paused) other.pause();
-          });
-        };
-        playHandler.__own = true;
-        origAddEventListener.call(v, 'play', playHandler);
-      }
+      attachPlayStart(v);
     });
   }
 
@@ -424,5 +450,5 @@
   document.addEventListener('DOMContentLoaded', scanVideos);
   scanVideos();
 
-  console.log('[自动学习] 脚本已启动（仅用于技术研究）');
+  console.log('[自动学习] 脚本已启动（等待点击播放）');
 })();
