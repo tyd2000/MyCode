@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         自动学习视频
 // @namespace    http://tampermonkey.net/
-// @version      1.0.5
-// @description  在Chrome中安装Tampermonkey然后安装该脚本即可打开课程页面，点击播放后自动完成学习任务
+// @version      1.0.3
+// @description  在Chrome中安装Tampermonkey然后安装该脚本打开课程页面即可，点击播放后自动完成学习任务
 // @author       t0ur1st
 // @match        https://www.gxela.gov.cn/watch*
 // @grant        none
@@ -129,7 +129,7 @@
     } catch (e) {}
   });
 
-  // ============ 4.2 伪装 currentTime：防止网站检测快进 ============
+  // ============ 4.2 伪装 currentTime ============
   let fakeCurrentTime = 0;
   let lastRealTime = 0;
   try {
@@ -319,7 +319,7 @@
     });
   };
 
-  // ============ 9. 点击播放后：倍速 + 逐步快进（不直接跳结尾） ============
+  // ============ 9. 点击播放后：倍速 + 逐步快进 ============
   function accelerate(video) {
     if (video.__accelerated) return;
     video.__accelerated = true;
@@ -332,7 +332,6 @@
       origAddEventListener.call(video, type, fn, true);
     };
 
-    // 设置真实倍速
     if (nativePlaybackRateSetter) {
       try {
         nativePlaybackRateSetter.call(video, PLAYBACK_RATE);
@@ -342,7 +341,6 @@
       }
     }
 
-    // 每 100ms 确认倍速 + 逐步快进
     const timer = setInterval(() => {
       if (window.__studyDone || video.ended) {
         clearInterval(timer);
@@ -350,7 +348,6 @@
       }
       if (video.paused) return;
 
-      // 维持倍速
       if (nativePlaybackRateSetter) {
         try {
           const real = nativePlaybackRateGetter
@@ -362,7 +359,6 @@
         } catch (_) {}
       }
 
-      // 逐步快进（用原生 setter，避免被伪装 getter 影响）
       if (FAST_FORWARD_STEP > 0 && video.duration && isFinite(video.duration)) {
         const cur = nativeCurrentTimeGetter
           ? nativeCurrentTimeGetter.call(video)
@@ -384,7 +380,6 @@
       }
     }, FAST_FORWARD_INTERVAL);
 
-    // 自然播到结尾（ended 触发）
     ownAdd('ended', () => {
       if (video.__endedHandled) return;
       video.__endedHandled = true;
@@ -398,11 +393,13 @@
           video.currentTime = video.duration;
         }
         video.pause();
+        // 清空 src 并 load，让播放器无法再播
+        video.removeAttribute('src');
+        video.load();
       } catch (_) {}
       console.log('[自动学习] 播放结束，停止所有上报');
     });
 
-    // 结束后被暂停，锁在最后
     ownAdd('pause', () => {
       if (video.__shouldStayAtEnd && !video.__pauseHandled) {
         video.__pauseHandled = true;
