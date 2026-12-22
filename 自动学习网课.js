@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动学习视频
 // @namespace    http://tampermonkey.net/
-// @version      1.0.1
+// @version      1.0.2
 // @description  在Chrome中安装Tampermonkey然后安装该脚本即可打开课程页面，脚本会自动完成学习任务，拦截进度上报并加速播放，无需理会弹窗的“倍速播放”
 // @author       t0ur1st
 // @match        https://www.gxela.gov.cn/watch*
@@ -18,11 +18,11 @@
   const START_URL_PATTERN = /\/auth\/user\/study\/start/;
   const FAKE_PROGRESS = 100;
   const FAKE_THIS_TIME = 60;
-  const FAST_FORWARD_STEP = 10;       // 每次快进秒数
+  const PLAYBACK_RATE = 7;            // 真实倍速（内核执行），网站读到 1.0
+  const FAST_FORWARD_STEP = 20;        // 每次快进秒数，0=关闭大步跳转，避免 seeking
   const FAST_FORWARD_INTERVAL = 100;  // 快进间隔 ms
 
   // ============ 1. 拦截原生弹窗 ============
-  const originalAlert = window.alert;
   window.alert = function (message) {
     console.log('[已拦截弹窗 alert]', message);
   };
@@ -55,16 +55,22 @@
     subtree: true,
   });
 
-  // ============ 3. 隐藏真实倍速 ============
+  // ============ 3. 隐藏真实倍速（先保存原生 getter/setter） ============
+  let nativePlaybackRateGetter = null;
+  let nativePlaybackRateSetter = null;
   try {
     const proto = HTMLMediaElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'playbackRate');
-    if (desc && desc.get) {
+    if (desc && desc.get && desc.set) {
+      nativePlaybackRateGetter = desc.get;
+      nativePlaybackRateSetter = desc.set;
       Object.defineProperty(proto, 'playbackRate', {
         get: function () {
-          return 1.0;
+          return 1.0; // 网站读到的永远是 1.0
         },
-        set: function (_value) {},
+        set: function (value) {
+          console.log('[自动学习] 忽略网站设置 playbackRate =', value);
+        },
         configurable: true,
       });
     }
@@ -86,6 +92,21 @@
     }
     return origAddEventListener.call(this, type, listener, options);
   };
+
+  // 拦截 onratechange / onseeking / onseeked 属性赋值
+  ['onratechange', 'onseeking', 'onseeked'].forEach((prop) => {
+    try {
+      Object.defineProperty(HTMLMediaElement.prototype, prop, {
+        get: function () {
+          return null;
+        },
+        set: function () {
+          console.log(`[自动学习] 已阻止网站设置 ${prop}`);
+        },
+        configurable: true,
+      });
+    } catch (e) {}
+  });
 
   // ============ 5. 改写进度上报请求体 ============
   function getVideoDuration() {
@@ -122,31 +143,24 @@
   }
 
   // ============ 6. 篡改 progress/save 响应体 ============
-  // 把可能触发"已完成"弹窗的字段改成未完成
   function sanitizeResponse(data) {
     if (!data || typeof data !== 'object') return data;
-
     const patch = (obj) => {
       if (!obj || typeof obj !== 'object') return;
-      // 常见完成标记字段
       ['completed', 'isCompleted', 'finished', 'isFinished', 'complete'].forEach(
         (k) => {
           if (k in obj) obj[k] = false;
         }
       );
-      // 进度压到 99 以下，避免前端判断 100% 触发完成逻辑
       if ('progress' in obj && typeof obj.progress === 'number') {
         obj.progress = Math.min(obj.progress, 99);
       }
-      // 状态字段：常见 1=完成 / 2=完成 等，改成进行中
       if ('status' in obj && (obj.status === 1 || obj.status === 'completed')) {
         obj.status = 0;
       }
-      // 嵌套 data 字段
       if (obj.data && typeof obj.data === 'object') patch(obj.data);
       if (obj.result && typeof obj.result === 'object') patch(obj.result);
     };
-
     patch(data);
     return data;
   }
@@ -162,7 +176,6 @@
     const isSave = this.__url && SAVE_URL_PATTERN.test(this.__url);
     if (isSave) {
       body = rewriteBody(body);
-      // 拦截响应
       this.addEventListener('load', function () {
         try {
           const data = JSON.parse(this.responseText);
@@ -181,16 +194,14 @@
     return origSend.call(this, body);
   };
 
-  // ============ 8. 拦截 fetch（请求 + 响应） ============
+  // ============ 8. 拦截 fetch ============
   const origFetch = window.fetch;
   window.fetch = function (input, init = {}) {
     const url = typeof input === 'string' ? input : input?.url || '';
     const isSave = SAVE_URL_PATTERN.test(url);
-
     if (isSave && init.body) {
       init = { ...init, body: rewriteBody(init.body) };
     }
-
     return origFetch.call(this, input, init).then(async (response) => {
       if (!isSave) return response;
       try {
@@ -210,10 +221,11 @@
     });
   };
 
-  // ============ 9. 加速播放 ============
+  // ============ 9. 加速播放（倍速 + 结束锁定） ============
   function accelerate(video) {
     if (video.__accelerated) return;
     video.__accelerated = true;
+    video.__shouldStayAtEnd = false;
 
     const ownAdd = (type, fn) => {
       fn.__own = true;
@@ -222,20 +234,62 @@
 
     video.play().catch(() => {});
 
+    // 立即用原生 setter 设置真实倍速
+    if (nativePlaybackRateSetter) {
+      try {
+        nativePlaybackRateSetter.call(video, PLAYBACK_RATE);
+        console.log('[自动学习] 已设置真实倍速 =', PLAYBACK_RATE);
+      } catch (e) {
+        console.warn('[自动学习] 设置倍速失败', e);
+      }
+    }
+
+    // 每秒确认倍速没被网站重置
     const timer = setInterval(() => {
-      if (video.paused || video.ended) return;
-      if (video.duration && isFinite(video.duration)) {
+      if (video.ended) {
+        clearInterval(timer);
+        return;
+      }
+      if (video.paused) return;
+      if (nativePlaybackRateSetter) {
+        try {
+          const real = nativePlaybackRateGetter
+            ? nativePlaybackRateGetter.call(video)
+            : video.playbackRate;
+          if (real !== PLAYBACK_RATE) {
+            nativePlaybackRateSetter.call(video, PLAYBACK_RATE);
+          }
+        } catch (_) {}
+      }
+      // 可选：温和补偿（默认 0 关闭）
+      if (FAST_FORWARD_STEP > 0 && video.duration && isFinite(video.duration)) {
         const next = video.currentTime + FAST_FORWARD_STEP;
         if (next >= video.duration) {
           video.currentTime = video.duration;
-          clearInterval(timer);
         } else {
           video.currentTime = next;
         }
       }
     }, FAST_FORWARD_INTERVAL);
 
-    ownAdd('ended', () => clearInterval(timer));
+    // 结束时停在最后一帧并锁定
+    ownAdd('ended', () => {
+      video.__shouldStayAtEnd = true;
+      clearInterval(timer);
+      try {
+        video.currentTime = video.duration;
+        video.pause();
+      } catch (_) {}
+    });
+
+    // 如果网站试图在结束后把 currentTime 重置回 0，立即拉回最后
+    ownAdd('pause', () => {
+      if (video.__shouldStayAtEnd) {
+        try {
+          video.currentTime = video.duration;
+        } catch (_) {}
+      }
+    });
   }
 
   // ============ 10. 防多视频同时播放检测 ============
