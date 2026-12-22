@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动学习视频
 // @namespace    http://tampermonkey.net/
-// @version      1.0.3
+// @version      1.0.4
 // @description  在Chrome中安装Tampermonkey然后安装该脚本即可打开课程页面，脚本会自动完成学习任务，拦截进度上报并加速播放，无需理会弹窗的“倍速播放”
 // @author       t0ur1st
 // @match        https://www.gxela.gov.cn/watch*
@@ -13,6 +13,13 @@
 (function () {
   'use strict';
 
+  // 防止脚本重复注入/重复执行
+  if (window.__studyScriptLoaded) {
+    console.log('[自动学习] 脚本已加载，跳过重复执行');
+    return;
+  }
+  window.__studyScriptLoaded = true;
+
   // ============ 0. 配置 ============
   const SAVE_URL_PATTERN = /\/auth\/user\/study\/progress\/save/;
   const START_URL_PATTERN = /\/auth\/user\/study\/start/;
@@ -21,6 +28,9 @@
   const PLAYBACK_RATE = 7;
   const FAST_FORWARD_STEP = 20;
   const FAST_FORWARD_INTERVAL = 100;
+
+  window.__studyDone = false;
+  let xhrLogged = false;
 
   // ============ 1. 拦截原生弹窗 ============
   window.alert = function (message) {
@@ -229,12 +239,32 @@
   };
   XMLHttpRequest.prototype.send = function (body) {
     const isSave = this.__url && SAVE_URL_PATTERN.test(this.__url);
+
+    if (isSave && window.__studyDone) {
+      const self = this;
+      setTimeout(() => {
+        try {
+          Object.defineProperty(self, 'readyState', { value: 4, configurable: true });
+          Object.defineProperty(self, 'status', { value: 200, configurable: true });
+          const fake = JSON.stringify({ code: 200, msg: '操作成功', data: null });
+          Object.defineProperty(self, 'responseText', { value: fake, configurable: true });
+          Object.defineProperty(self, 'response', { value: fake, configurable: true });
+          self.dispatchEvent(new Event('load'));
+          self.dispatchEvent(new Event('loadend'));
+        } catch (e) {}
+      }, 0);
+      return;
+    }
+
     if (isSave) {
       body = rewriteBody(body);
       this.addEventListener('load', function () {
         try {
           const data = JSON.parse(this.responseText);
-          console.log('[自动学习] XHR 原始响应:', JSON.parse(JSON.stringify(data)));
+          if (!xhrLogged) {
+            xhrLogged = true;
+            console.log('[自动学习] XHR 原始响应:', JSON.parse(JSON.stringify(data)));
+          }
           const patched = sanitizeResponse(data);
           Object.defineProperty(this, 'responseText', {
             writable: true,
@@ -254,6 +284,16 @@
   window.fetch = function (input, init = {}) {
     const url = typeof input === 'string' ? input : input?.url || '';
     const isSave = SAVE_URL_PATTERN.test(url);
+
+    if (isSave && window.__studyDone) {
+      return Promise.resolve(
+        new Response(JSON.stringify({ code: 200, msg: '操作成功', data: null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    }
+
     if (isSave && init.body) {
       init = { ...init, body: rewriteBody(init.body) };
     }
@@ -262,7 +302,10 @@
       try {
         const cloned = response.clone();
         const data = await cloned.json();
-        console.log('[自动学习] fetch 原始响应:', JSON.parse(JSON.stringify(data)));
+        if (!xhrLogged && !window.__studyDone) {
+          xhrLogged = true;
+          console.log('[自动学习] fetch 原始响应:', JSON.parse(JSON.stringify(data)));
+        }
         const patched = sanitizeResponse(data);
         return new Response(JSON.stringify(patched), {
           status: response.status,
@@ -281,6 +324,8 @@
     if (video.__accelerated) return;
     video.__accelerated = true;
     video.__shouldStayAtEnd = false;
+    video.__endedHandled = false;
+    video.__pauseHandled = false;
 
     const ownAdd = (type, fn) => {
       fn.__own = true;
@@ -324,17 +369,24 @@
       }
     }, FAST_FORWARD_INTERVAL);
 
+    // 结束只处理一次
     ownAdd('ended', () => {
+      if (video.__endedHandled) return;
+      video.__endedHandled = true;
+      window.__studyDone = true;
       video.__shouldStayAtEnd = true;
       clearInterval(timer);
       try {
         video.currentTime = video.duration;
         video.pause();
       } catch (_) {}
+      console.log('[自动学习] 播放结束，停止所有上报');
     });
 
+    // pause 只处理一次，避免反复触发 ended
     ownAdd('pause', () => {
-      if (video.__shouldStayAtEnd) {
+      if (video.__shouldStayAtEnd && !video.__pauseHandled) {
+        video.__pauseHandled = true;
         try {
           video.currentTime = video.duration;
         } catch (_) {}
@@ -345,14 +397,25 @@
   // ============ 10. 防多视频同时播放检测 ============
   function scanVideos() {
     document.querySelectorAll('video').forEach((v) => {
+      if (window.__studyDone) {
+        // 已完成，不再加速新出现的 video
+        try {
+          v.pause();
+          v.currentTime = v.duration;
+        } catch (_) {}
+        return;
+      }
       accelerate(v);
-      const playHandler = () => {
-        document.querySelectorAll('video').forEach((other) => {
-          if (other !== v && !other.paused) other.pause();
-        });
-      };
-      playHandler.__own = true;
-      origAddEventListener.call(v, 'play', playHandler);
+      if (!v.__multiPlayHandlerAttached) {
+        v.__multiPlayHandlerAttached = true;
+        const playHandler = () => {
+          document.querySelectorAll('video').forEach((other) => {
+            if (other !== v && !other.paused) other.pause();
+          });
+        };
+        playHandler.__own = true;
+        origAddEventListener.call(v, 'play', playHandler);
+      }
     });
   }
 
