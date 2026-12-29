@@ -1,8 +1,8 @@
 /*!
- * QuickQuiz 页内搜题引擎 v1.0
+ * QuickQuiz 页内搜题引擎 v1.1
  * 纯原生 JS，无依赖，不发起网络请求，不切换标签页/窗口，不改变页面焦点与可见性。
  * 数据由 window.QQ_BANK 提供：[科目, 题型, 题干, 答案字母, 选项数组, 来源]
- * 快捷键 Alt+Q 显示/隐藏面板。
+ * 快捷键 Alt+Q 显示/隐藏面板；Alt+S 启停自动答题。
  */
 (function () {
   'use strict';
@@ -13,7 +13,7 @@
   }
 
   var QQ = {};
-  QQ.VERSION = '1.0';
+  QQ.VERSION = '1.1';
   QQ.entries = [];
   QQ.exact = Object.create(null);
 
@@ -63,6 +63,7 @@
     var raw = window.QQ_BANK || [];
     QQ.entries = [];
     QQ.exact = Object.create(null);
+    var seen = Object.create(null);
     for (var i = 0; i < raw.length; i++) {
       var r = raw[i];
       var options = r[4] || [];
@@ -77,6 +78,10 @@
         optsN: options.map(QQ.norm),
         correctTexts: []
       };
+      // 去重：归一化题干 + 排序后的选项文本集合（选项顺序无关）
+      var sig = e.n + '|' + e.optsN.slice().sort().join('|');
+      if (seen[sig]) continue;
+      seen[sig] = 1;
       var letters = String(e.answer).split(',');
       for (var j = 0; j < letters.length; j++) {
         var k = QQ.keyIndex(letters[j]);
@@ -206,17 +211,26 @@
 
   /* ---------- DOM 题目提取 ---------- */
   var STEM_SELECTORS = [
-    '.review-question', '.question-content', '.paper-draft-q-text',
-    '.question-stem', '.question-title', '.preview-body',
-    '[class*="question-text"]', '[class*="stem"]'
+    '.review-question', '.question-text', '[class*="question-text"]',
+    '.question-stem', '[class*="question-stem"]', '.question-title', '.paper-draft-q-text',
+    '.question-content', '.preview-body', '[class*="stem"]'
   ];
   var OPT_CONTAINER_SELECTORS = [
     '.review-options', '.question-options', '.paper-options', '.preview-options',
-    '[class*="option-list"]', '[class*="options"]'
+    '.el-radio-group', '.el-checkbox-group', '.judge-buttons',
+    '[class*="option-list"]', '[class*="option-group"]', '[class*="options"]'
   ];
   var OPT_ITEM_SELECTORS = [
     '.review-option', '.question-option', '.paper-option-row', '.preview-option',
-    '[class*="option-row"]', '[class*="option-item"]'
+    '.el-radio', '.el-checkbox', '.judge-buttons button',
+    '[class*="option-row"]', '[class*="option-item"]', '[class*="option-label"]'
+  ];
+  var OPT_KEY_SELECTORS = [
+    '.review-option-key', '.option-key', '.paper-option-key', '[class*="option-key"]'
+  ];
+  var OPT_TEXT_SELECTORS = [
+    '.review-option-text', '.option-text', '.paper-option-text',
+    '.el-radio__label', '.el-checkbox__label', '[class*="option-text"]'
   ];
   var TYPE_SELECTORS = ['.type-tag', '.question-tag-type', '[class*="type-tag"]', '[class*="question-type"]'];
 
@@ -243,11 +257,12 @@
   function parseOptionsFromContainer(container) {
     var items = container.querySelectorAll(OPT_ITEM_SELECTORS.join(','));
     if (!items.length) items = container.children;
-    var map = {};
+    var arr = [], hasLetter = false;
     for (var i = 0; i < items.length; i++) {
       var it = items[i];
-      var keyEl = findOne(it, ['.review-option-key', '.option-key', '.paper-option-key', '[class*="option-key"]']);
-      var txtEl = findOne(it, ['.review-option-text', '.option-text', '.paper-option-text', '[class*="option-text"]']);
+      if (!visible(it)) continue;
+      var keyEl = findOne(it, OPT_KEY_SELECTORS);
+      var txtEl = findOne(it, OPT_TEXT_SELECTORS);
       var key = keyEl ? textOf(keyEl).trim() : '';
       var txt = txtEl ? textOf(txtEl) : textOf(it);
       var km = /^([A-Za-z])$/.exec(key);
@@ -255,7 +270,21 @@
         var lm = /^\s*([A-Za-z])\s*[、.．:：)）]\s*([\s\S]+)$/.exec(txt);
         if (lm) { km = [null, lm[1]]; txt = lm[2]; }
       }
-      if (km && txt) map[km[1].toUpperCase()] = txt.trim();
+      if (km) hasLetter = true;
+      arr.push({ key: km ? km[1].toUpperCase() : '', text: txt.trim() });
+    }
+    var map = {};
+    if (hasLetter) {
+      for (var a = 0; a < arr.length; a++) {
+        if (!arr[a].text) continue;
+        map[arr[a].key || String.fromCharCode(65 + a)] = arr[a].text;
+      }
+    } else {
+      // 无字母前缀时按 DOM 顺序分配 A/B/C/D（与按键 1/2/3/4 一一对应）
+      for (var b = 0; b < arr.length; b++) {
+        if (!arr[b].text || arr[b].text.length > 300) continue;
+        map[String.fromCharCode(65 + Object.keys(map).length)] = arr[b].text;
+      }
     }
     var keys = Object.keys(map).sort();
     return keys.map(function (k) { return map[k]; });
@@ -293,7 +322,7 @@
     }
     // 兜底：按题干特征扫描通用容器
     if (!stems.length) {
-      var all = document.querySelectorAll('div,section,article,li');
+      var all = document.querySelectorAll('div,section,article,li,p');
       for (var a = 0; a < all.length; a++) {
         var el = all[a], txt = textOf(el);
         if (txt.length < 15 || txt.length > 900) continue;
@@ -302,21 +331,47 @@
         stems.push(el);
       }
     }
+    // 兜底 2：单题页面的最小题干容器（含填空或括号特征）
+    if (!stems.length) {
+      var cands = document.querySelectorAll('div,section,article,p,li');
+      for (var c = 0; c < cands.length; c++) {
+        var ce = cands[c], ct = textOf(ce);
+        if (ct.length < 12 || ct.length > 500) continue;
+        if (!/[（(]\s*[）)]|_{2,}/.test(ct)) continue;
+        var nested = false;
+        for (var k = 0; k < ce.children.length; k++) {
+          var kt = textOf(ce.children[k]);
+          if (kt.length >= 12 && /[（(]\s*[）)]|_{2,}/.test(kt)) { nested = true; break; }
+        }
+        if (!nested) stems.push(ce);
+      }
+    }
     for (var s = 0; s < stems.length; s++) {
       var stemEl = stems[s];
+      // 若已被更高优先级选择器收录的子题干包含在内，跳过外层容器
+      var covered = false;
+      for (var q = 0; q < s; q++) {
+        if (stems[q] && stemEl !== stems[q] && stemEl.contains(stems[q])) { covered = true; break; }
+      }
+      if (covered) continue;
       var stem = QQ.cleanStem(textOf(stemEl));
       if (stem.length < 6 || stem.length > 800 || seen[stem]) continue;
       seen[stem] = 1;
       // 向上寻找选项容器
       var optEl = null, anc = stemEl;
-      for (var up = 0; up < 4 && anc; up++, anc = anc.parentElement) {
+      for (var up = 0; up < 6 && anc; up++, anc = anc.parentElement) {
         optEl = findOne(anc, OPT_CONTAINER_SELECTORS);
-        if (optEl && optEl !== stemEl) break;
+        if (optEl && optEl !== stemEl && !optEl.contains(stemEl)) break;
+        optEl = null;
       }
       var opts = optEl ? parseOptionsFromContainer(optEl) : [];
       if (!opts.length) {
         var sib = stemEl.nextElementSibling;
         if (sib && visible(sib)) opts = parseOptionsFromContainer(sib);
+      }
+      if (!opts.length && stemEl.parentElement) {
+        var psib = stemEl.parentElement.nextElementSibling;
+        if (psib && visible(psib)) opts = parseOptionsFromContainer(psib);
       }
       if (!opts.length) {
         // 从父容器文本中解析 A、... B、...
@@ -374,7 +429,15 @@
     '.res:hover{background:#f0f6ff}',
     '.res .t{font-size:11px;color:#0b7a45;font-weight:700}',
     '.res .s{font-size:11px;color:#405a75;word-break:break-all}',
-    '.none{color:#b45309;font-size:12px;font-weight:600}'
+    '.none{color:#b45309;font-size:12px;font-weight:600}',
+    '.autobox{border:1px solid #c7d9ef;border-radius:8px;padding:8px;margin-bottom:10px;background:#eff6ff}',
+    '.autobox .ttl{font-size:12px;font-weight:700;color:#1e3a5f;margin-bottom:6px;display:flex;justify-content:space-between}',
+    '.autobox .ttl span{font-size:10px;font-weight:500;color:#6b829b}',
+    'select{border:1px solid #c8d8ea;border-radius:6px;padding:4px 5px;font:11px/1.4 "Microsoft YaHei",sans-serif;color:#1e3a5f;background:#fff}',
+    'button.act.on{background:#0b7a45}',
+    'button.act.on:hover{background:#09683b}',
+    'button.act.stop{background:#c2410c}',
+    '.status{font-size:11px;color:#37536f;margin-top:6px;line-height:1.45;word-break:break-all}'
   ].join('');
 
   QQ.renderAuto = function (item, results) {
@@ -502,12 +565,182 @@
       hostConnected: !!QQ.ui && !!QQ.ui.host && QQ.ui.host.isConnected,
       hostDisplay: QQ.ui && QQ.ui.host ? QQ.ui.host.style.display : null,
       detectedQuestions: QQ.scanPage().length,
+      autoRunning: QQ.auto.running,
+      autoAnswered: QQ.auto.answered,
       frames: frames,
       csp: csp,
       lastError: window.__QUICKQUIZ_ERROR__ || null
     };
     try { console.log('[QuickQuiz 诊断]', info); } catch (e) {}
     return info;
+  };
+
+  /* ---------- 自动答题（页内键盘模拟，不切换窗口/焦点） ---------- */
+  QQ.auto = {
+    running: false,
+    runId: 0,
+    delay: 420,
+    minScore: 600,
+    keyMode: 'digit',
+    answered: 0,
+    missed: 0,
+    stalls: 0,
+    lastKey: '',
+    step: 'idle',
+    current: '',
+    message: '未开启',
+    timer: null
+  };
+
+  function makeKeyEvent(type, key, code, keyCode) {
+    var ev = new KeyboardEvent(type, {
+      key: key, code: code, bubbles: true, cancelable: true, composed: true,
+      location: 0, repeat: false, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false
+    });
+    try {
+      Object.defineProperty(ev, 'keyCode', { get: function () { return keyCode; } });
+      Object.defineProperty(ev, 'which', { get: function () { return keyCode; } });
+    } catch (e) { /* 只读属性忽略 */ }
+    return ev;
+  }
+
+  QQ.fireKey = function (key, code, keyCode) {
+    var target = document.activeElement || document.body || document.documentElement;
+    if (!target || !target.dispatchEvent) target = document;
+    target.dispatchEvent(makeKeyEvent('keydown', key, code, keyCode));
+    target.dispatchEvent(makeKeyEvent('keyup', key, code, keyCode));
+    try {
+      if (document.body && !document.body.contains(target)) {
+        document.dispatchEvent(makeKeyEvent('keydown', key, code, keyCode));
+        document.dispatchEvent(makeKeyEvent('keyup', key, code, keyCode));
+      }
+    } catch (e) {}
+  };
+
+  QQ.answerKeyDef = function (index, mode) {
+    if (mode === 'letter') {
+      var l = String.fromCharCode(65 + index);
+      return { key: l, code: 'Key' + l, keyCode: 65 + index };
+    }
+    return { key: String(index + 1), code: 'Digit' + (index + 1), keyCode: 49 + index };
+  };
+
+  QQ.autoRender = function () {
+    var A = QQ.auto;
+    if (!QQ.ui || !QQ.ui.status) return;
+    if (QQ.ui.autoBtn) {
+      QQ.ui.autoBtn.textContent = A.running ? '停止自动答题' : '开启自动答题';
+      QQ.ui.autoBtn.className = 'act ' + (A.running ? 'stop' : 'on');
+    }
+    QQ.ui.status.textContent = '已答 ' + A.answered + ' · 未命中 ' + A.missed +
+      ' · ' + (A.running ? '运行中' : '已停止') + (A.message ? ' · ' + A.message : '');
+  };
+
+  QQ.autoStop = function (msg) {
+    var A = QQ.auto;
+    A.running = false;
+    A.runId++;
+    clearTimeout(A.timer);
+    A.timer = null;
+    A.step = 'idle';
+    if (msg) A.message = msg;
+    QQ.autoRender();
+    try { console.log('[QuickQuiz 自动答题] ' + A.message); } catch (e) {}
+  };
+
+  QQ.autoStart = function () {
+    var A = QQ.auto;
+    if (A.running) return true;
+    A.running = true;
+    A.runId++;
+    A.answered = 0;
+    A.missed = 0;
+    A.stalls = 0;
+    A.lastKey = '';
+    A.current = '';
+    A.message = '等待识别当前题目';
+    A.step = 'scan';
+    QQ.autoRender();
+    QQ.autoStep();
+    return true;
+  };
+
+  QQ.autoToggle = function () {
+    if (QQ.auto.running) QQ.autoStop('手动停止');
+    else QQ.autoStart();
+    return QQ.auto.running;
+  };
+
+  QQ.autoStep = function () {
+    var A = QQ.auto;
+    if (!A.running) return;
+    var rid = A.runId;
+    try {
+      var items = QQ.scanPage();
+      var item = QQ.pickVisible(items);
+      if (!item || !item.stem) {
+        A.stalls++;
+        A.message = '未识别到题干（' + A.stalls + '/10）';
+        QQ.autoRender();
+        if (A.stalls >= 10) { QQ.autoStop('连续未识别到题干，已自动暂停'); return; }
+        A.timer = setTimeout(QQ.autoStep, Math.max(300, A.delay));
+        return;
+      }
+      var key = QQ.norm(item.stem) + '|' + item.options.map(QQ.norm).join('|');
+      if (key === A.lastKey) {
+        A.stalls++;
+        A.message = '等待翻页…（' + A.stalls + '/12）';
+        QQ.autoRender();
+        if (A.stalls >= 12) { QQ.autoStop('翻页后题干未变化，已自动暂停'); return; }
+        A.timer = setTimeout(QQ.autoStep, Math.max(300, A.delay));
+        return;
+      }
+      var res = QQ.match(item.stem, item.options, item.type, 2);
+      var top = res[0];
+      if (!top || top.score < A.minScore) {
+        A.missed++;
+        A.lastKey = key;
+        QQ.renderAuto(item, res);
+        QQ.autoStop('未命中题库（' + item.stem.slice(0, 36) + '…），已暂停，请手动作答');
+        return;
+      }
+      var idxs = [], ls = String(top.mapped.letters || '').split(',');
+      for (var i = 0; i < ls.length; i++) {
+        var idx = QQ.keyIndex(ls[i]);
+        if (idx >= 0 && idx < 8 && idxs.indexOf(idx) < 0) idxs.push(idx);
+      }
+      if (!idxs.length) { QQ.autoStop('答案无法映射为按键，已暂停'); return; }
+      idxs.sort(function (x, y) { return x - y; });
+      A.lastKey = key;
+      A.stalls = 0;
+      A.current = item.stem.slice(0, 48);
+      A.message = '本题按 ' + idxs.map(function (x) { return x + 1; }).join('+') + ' → 下一题';
+      QQ.renderAuto(item, res);
+      QQ.autoRender();
+      A.step = 'answer';
+      var pressIndex = function (n) {
+        if (!A.running || A.runId !== rid) return;
+        if (n >= idxs.length) {
+          A.timer = setTimeout(function () {
+            if (!A.running || A.runId !== rid) return;
+            A.answered++;
+            A.step = 'next';
+            QQ.fireKey('ArrowRight', 'ArrowRight', 39);
+            A.message = '已按 → 下一题 · 已答 ' + A.answered;
+            QQ.autoRender();
+            A.timer = setTimeout(QQ.autoStep, Math.max(260, A.delay));
+          }, 110);
+          return;
+        }
+        var k = QQ.answerKeyDef(idxs[n], A.keyMode);
+        QQ.fireKey(k.key, k.code, k.keyCode);
+        A.timer = setTimeout(function () { pressIndex(n + 1); }, 100);
+      };
+      A.timer = setTimeout(function () { pressIndex(0); }, 60);
+    } catch (e) {
+      window.__QUICKQUIZ_ERROR__ = String(e && e.stack || e);
+      QQ.autoStop('自动答题异常：' + e);
+    }
   };
 
   QQ.initUI = function () {
@@ -523,6 +756,17 @@
       '<div class="head" id="h"><b>快速搜题</b><span class="cnt" id="cnt"></span>' +
       '<button id="min" title="收起">−</button><button id="close" title="关闭">×</button></div>' +
       '<div class="body" id="b">' +
+      '<div class="autobox">' +
+      '<div class="ttl">自动答题 <span>Alt+S 启停 · 不自动交卷</span></div>' +
+      '<div class="row" style="margin:0"><button class="act on" id="autoBtn">开启自动答题</button>' +
+      '<select id="autoDelay" title="每题间隔"><option value="260">快 260ms</option><option value="420" selected>中 420ms</option><option value="700">慢 700ms</option><option value="1200">极慢 1.2s</option></select>' +
+      '</div>' +
+      '<div class="row" style="margin:6px 0 0">' +
+      '<select id="autoMode" title="选项按键"><option value="digit" selected>数字键 1-4</option><option value="letter">字母键 A-D</option></select>' +
+      '<select id="autoMin" title="匹配阈值"><option value="600" selected>高置信</option><option value="350">中置信</option><option value="180">低置信</option></select>' +
+      '</div>' +
+      '<div class="status" id="status"></div>' +
+      '</div>' +
       '<div id="auto"></div>' +
       '<input id="q" placeholder="关键词搜题，空格分隔" />' +
       '<div id="list"></div>' +
@@ -536,10 +780,12 @@
       host: host, panel: root.getElementById('p'), head: root.getElementById('h'),
       auto: root.getElementById('auto'), q: root.getElementById('q'),
       list: root.getElementById('list'), paste: root.getElementById('paste'),
-      cnt: root.getElementById('cnt')
+      cnt: root.getElementById('cnt'), status: root.getElementById('status'),
+      autoBtn: root.getElementById('autoBtn')
     };
     QQ.ui.cnt.textContent = QQ.entries.length + ' 题 · Alt+Q';
     QQ.renderAuto(null, []);
+    QQ.autoRender();
 
     root.getElementById('min').addEventListener('click', function () {
       var b = root.getElementById('b');
@@ -555,6 +801,16 @@
     root.getElementById('re').addEventListener('click', function () {
       QQ._lastKey = '';
       QQ.autoScan();
+    });
+    QQ.ui.autoBtn.addEventListener('click', function () { QQ.autoToggle(); });
+    root.getElementById('autoDelay').addEventListener('change', function () {
+      QQ.auto.delay = parseInt(this.value, 10) || 420;
+    });
+    root.getElementById('autoMode').addEventListener('change', function () {
+      QQ.auto.keyMode = this.value;
+    });
+    root.getElementById('autoMin').addEventListener('change', function () {
+      QQ.auto.minScore = parseInt(this.value, 10) || 600;
     });
     var qt = null;
     QQ.ui.q.addEventListener('input', function () {
@@ -583,11 +839,15 @@
 
     // 捕获阶段监听，避免被考试页的 keydown stopPropagation 拦截
     window.addEventListener('keydown', function (ev) {
+      var mod = (ev.altKey && !ev.ctrlKey) || (ev.ctrlKey && ev.shiftKey);
+      if (!mod) return;
       var isQ = (ev.code === 'KeyQ') || (ev.key === 'q' || ev.key === 'Q');
-      if (isQ && ((ev.altKey && !ev.ctrlKey) || (ev.ctrlKey && ev.shiftKey))) {
+      var isS = (ev.code === 'KeyS') || (ev.key === 's' || ev.key === 'S');
+      if (isQ || isS) {
         ev.preventDefault();
         ev.stopPropagation();
-        QQ.toggle();
+        if (isS) QQ.autoToggle();
+        else QQ.toggle();
       }
     }, true);
   };
@@ -611,6 +871,7 @@
   };
 
   QQ.reload = function () {
+    QQ.autoStop('脚本重载，自动答题已停止');
     QQ.buildIndex();
     QQ._lastKey = '';
     QQ.initUI();
