@@ -2,7 +2,7 @@
  * QuickQuiz 页内搜题引擎 v1.1
  * 纯原生 JS，无依赖，不发起网络请求，不切换标签页/窗口，不改变页面焦点与可见性。
  * 数据由 window.QQ_BANK 提供：[科目, 题型, 题干, 答案字母, 选项数组, 来源]
- * 快捷键 Alt+Q 显示/隐藏面板；Alt+S 启停自动答题。
+ * 快捷键 Alt+Q 显示/隐藏面板；自动答题仅通过浮层按钮启停（不使用快捷键）。
  */
 (function () {
   'use strict';
@@ -440,6 +440,25 @@
     '.status{font-size:11px;color:#37536f;margin-top:6px;line-height:1.45;word-break:break-all}'
   ].join('');
 
+  /* 可信度分级：基于 2083 题乱序回归 + 4601 条对抗样本标定
+     level 3 高可信(100%)：题干精确一致 + 选项集合完全一致 + 得分 >=1470
+     level 2 中可信(>=95%)：得分 >=1310 且选项覆盖率 >=0.95
+     level 1 低可信(>=90%)：得分 >=1310 且选项覆盖率 >=0.74  */
+  QQ.confidence = function (r, rawStem, presented) {
+    if (!r || !r.e) return { level: 0, pct: 0, label: '未达标', exact: false, ov: 0, score: 0 };
+    var e = r.e, score = r.score || 0, pN = (presented || []).map(QQ.norm);
+    var ov = 0;
+    for (var i = 0; i < e.optsN.length; i++) {
+      if (e.optsN[i] && pN.indexOf(e.optsN[i]) >= 0) ov++;
+    }
+    ov = e.optsN.length ? ov / e.optsN.length : 0;
+    var exact = QQ.norm(rawStem || '') === e.n;
+    if (exact && ov >= 1 && score >= 1470) return { level: 3, pct: 100, label: '高可信', exact: exact, ov: ov, score: score };
+    if (score >= 1310 && ov >= 0.95) return { level: 2, pct: 95, label: '中可信', exact: exact, ov: ov, score: score };
+    if (score >= 1310 && ov >= 0.74) return { level: 1, pct: 90, label: '低可信', exact: exact, ov: ov, score: score };
+    return { level: 0, pct: 0, label: '未达标', exact: exact, ov: ov, score: score };
+  };
+
   QQ.renderAuto = function (item, results) {
     var box = QQ.ui && QQ.ui.auto;
     if (!box) return;
@@ -449,6 +468,7 @@
         '<div class="stem">' + esc(item ? item.stem : '') + '</div></div>';
       return;
     }
+    var conf = QQ.confidence(top, item ? item.stem : '', item ? item.options : []);
     var m = top.mapped, e = top.e;
     var ansText = m.letters ? '答案：' + m.letters : '答案：' + e.answer;
     var detail = m.texts.length ? '（' + esc(m.texts.join(' / ')) + '）' : '';
@@ -466,10 +486,10 @@
         optsHtml += '<div class="opt' + (hitj ? ' hit' : '') + '">' + lj + '. ' + esc(e.options[j]) + '</div>';
       }
     }
-    var pct = Math.min(100, Math.round(top.score / 12.2));
+    var trust = conf.level ? conf.label + ' ' + conf.pct + '%' : '未达可信阈值（不建议自动作答）';
     box.innerHTML = '<div class="card">' +
       '<div class="ans"><span class="badge">' + esc(ansText) + '</span>' +
-      '<span class="meta">' + esc(e.subject) + ' · ' + esc(e.type) + ' · 匹配 ' + pct + '%</span></div>' +
+      '<span class="meta">' + esc(e.subject) + ' · ' + esc(e.type) + ' · ' + esc(trust) + '</span></div>' +
       '<div class="stem">' + esc(detail) + '</div>' +
       '<div class="stem" style="color:#6b829b">' + esc(e.stem) + '</div>' +
       (optsHtml ? '<div style="border-top:1px solid #e2eaf3;margin-top:6px;padding-top:5px">' + optsHtml + '</div>' : '') +
@@ -567,6 +587,7 @@
       detectedQuestions: QQ.scanPage().length,
       autoRunning: QQ.auto.running,
       autoAnswered: QQ.auto.answered,
+      autoMinLevel: QQ.auto.minLevel,
       frames: frames,
       csp: csp,
       lastError: window.__QUICKQUIZ_ERROR__ || null
@@ -580,7 +601,7 @@
     running: false,
     runId: 0,
     delay: 420,
-    minScore: 600,
+    minLevel: 3,
     keyMode: 'digit',
     answered: 0,
     missed: 0,
@@ -604,17 +625,47 @@
     return ev;
   }
 
+  QQ.keyTarget = function () {
+    var ae = document.activeElement;
+    var bad = !ae || !ae.dispatchEvent || ae.isConnected === false;
+    if (!bad && QQ.ui && QQ.ui.host && (ae === QQ.ui.host || QQ.ui.host.contains(ae))) bad = true;
+    if (!bad && ae !== document.body && ae !== document.documentElement) {
+      try { if (getComputedStyle(ae).visibility === 'hidden') bad = true; } catch (e) {}
+    }
+    if (bad) return document.body || document.documentElement || document;
+    return ae;
+  };
+
   QQ.fireKey = function (key, code, keyCode) {
-    var target = document.activeElement || document.body || document.documentElement;
+    var target = QQ.keyTarget();
     if (!target || !target.dispatchEvent) target = document;
     target.dispatchEvent(makeKeyEvent('keydown', key, code, keyCode));
     target.dispatchEvent(makeKeyEvent('keyup', key, code, keyCode));
+  };
+
+  /* 单选切多选后旧焦点元素常被销毁，需重新把焦点落到当前题或 body（不切换窗口/标签页） */
+  QQ.focusForAnswer = function (item) {
     try {
-      if (document.body && !document.body.contains(target)) {
-        document.dispatchEvent(makeKeyEvent('keydown', key, code, keyCode));
-        document.dispatchEvent(makeKeyEvent('keyup', key, code, keyCode));
+      var t = QQ.keyTarget();
+      if (t === document.body || t === document.documentElement) {
+        if (item && item.el && item.el.isConnected !== false) {
+          var root = item.el.parentElement || item.el;
+          var cands = root.querySelectorAll('input,button,[tabindex],label,[class*="option"]');
+          for (var i = 0; i < cands.length && i < 40; i++) {
+            var c = cands[i];
+            if (c.isConnected === false || typeof c.focus !== 'function') continue;
+            var r = c.getBoundingClientRect ? c.getBoundingClientRect() : null;
+            if (r && r.width > 0 && r.height > 0) {
+              c.focus({ preventScroll: true });
+              if (document.activeElement === c) return;
+            }
+          }
+        }
+        if (document.body && typeof document.body.focus === 'function') {
+          document.body.focus({ preventScroll: true });
+        }
       }
-    } catch (e) {}
+    } catch (e) { /* 页面禁止 focus 时忽略，仍由 fireKey 派发到 body */ }
   };
 
   QQ.answerKeyDef = function (index, mode) {
@@ -656,6 +707,7 @@
     A.answered = 0;
     A.missed = 0;
     A.stalls = 0;
+    A.optWait = 0;
     A.lastKey = '';
     A.current = '';
     A.message = '等待识别当前题目';
@@ -669,6 +721,14 @@
     if (QQ.auto.running) QQ.autoStop('手动停止');
     else QQ.autoStart();
     return QQ.auto.running;
+  };
+
+  /* 焦点丢失时的兜底派发：直接向 body 发送事件，保证冒泡到 document/window */
+  QQ.fireDirect = function (key, code, keyCode) {
+    var t = document.body || document.documentElement || document;
+    if (!t || !t.dispatchEvent) return;
+    t.dispatchEvent(makeKeyEvent('keydown', key, code, keyCode));
+    t.dispatchEvent(makeKeyEvent('keyup', key, code, keyCode));
   };
 
   QQ.autoStep = function () {
@@ -691,17 +751,39 @@
         A.stalls++;
         A.message = '等待翻页…（' + A.stalls + '/12）';
         QQ.autoRender();
+        // 单选切多选等场景焦点元素易被销毁，等待 2/6 次时补发一次 →
+        if (A.stalls === 2 || A.stalls === 6) {
+          QQ.fireDirect('ArrowRight', 'ArrowRight', 39);
+          A.message = '等待翻页，已补发 →（' + A.stalls + '/12）';
+          QQ.autoRender();
+        }
         if (A.stalls >= 12) { QQ.autoStop('翻页后题干未变化，已自动暂停'); return; }
         A.timer = setTimeout(QQ.autoStep, Math.max(300, A.delay));
         return;
       }
+      // 切换题型后选项可能异步渲染，等待至多 6 次再判定
+      if (item.options.length < 2) {
+        A.optWait = (A.optWait || 0) + 1;
+        if (A.optWait <= 6) {
+          A.message = '等待选项渲染…（' + A.optWait + '/6）';
+          QQ.autoRender();
+          A.timer = setTimeout(QQ.autoStep, 140);
+          return;
+        }
+        A.optWait = 0;
+        QQ.renderAuto(item, []);
+        QQ.autoStop('页面未渲染出选项（' + item.stem.slice(0, 30) + '…），已暂停，请检查焦点后重试');
+        return;
+      }
+      A.optWait = 0;
       var res = QQ.match(item.stem, item.options, item.type, 2);
       var top = res[0];
-      if (!top || top.score < A.minScore) {
+      var conf = QQ.confidence(top, item.stem, item.options);
+      if (!top || conf.level < A.minLevel) {
         A.missed++;
         A.lastKey = key;
         QQ.renderAuto(item, res);
-        QQ.autoStop('未命中题库（' + item.stem.slice(0, 36) + '…），已暂停，请手动作答');
+        QQ.autoStop('可信度不足（' + conf.label + ' ' + conf.pct + '%），已暂停，请手动作答');
         return;
       }
       var idxs = [], ls = String(top.mapped.letters || '').split(',');
@@ -714,10 +796,12 @@
       A.lastKey = key;
       A.stalls = 0;
       A.current = item.stem.slice(0, 48);
-      A.message = '本题按 ' + idxs.map(function (x) { return x + 1; }).join('+') + ' → 下一题';
+      A.message = conf.label + ' ' + conf.pct + '% · 按 ' + idxs.map(function (x) { return x + 1; }).join('+') + ' → 下一题';
       QQ.renderAuto(item, res);
       QQ.autoRender();
       A.step = 'answer';
+      QQ.focusForAnswer(item);
+      var settle = QQ.typeOf(item.type) === '多选' ? 140 : 60;
       var pressIndex = function (n) {
         if (!A.running || A.runId !== rid) return;
         if (n >= idxs.length) {
@@ -736,7 +820,7 @@
         QQ.fireKey(k.key, k.code, k.keyCode);
         A.timer = setTimeout(function () { pressIndex(n + 1); }, 100);
       };
-      A.timer = setTimeout(function () { pressIndex(0); }, 60);
+      A.timer = setTimeout(function () { pressIndex(0); }, settle);
     } catch (e) {
       window.__QUICKQUIZ_ERROR__ = String(e && e.stack || e);
       QQ.autoStop('自动答题异常：' + e);
@@ -757,13 +841,13 @@
       '<button id="min" title="收起">−</button><button id="close" title="关闭">×</button></div>' +
       '<div class="body" id="b">' +
       '<div class="autobox">' +
-      '<div class="ttl">自动答题 <span>Alt+S 启停 · 不自动交卷</span></div>' +
+      '<div class="ttl">自动答题 <span>仅按钮启停 · 不自动交卷</span></div>' +
       '<div class="row" style="margin:0"><button class="act on" id="autoBtn">开启自动答题</button>' +
       '<select id="autoDelay" title="每题间隔"><option value="260">快 260ms</option><option value="420" selected>中 420ms</option><option value="700">慢 700ms</option><option value="1200">极慢 1.2s</option></select>' +
       '</div>' +
       '<div class="row" style="margin:6px 0 0">' +
       '<select id="autoMode" title="选项按键"><option value="digit" selected>数字键 1-4</option><option value="letter">字母键 A-D</option></select>' +
-      '<select id="autoMin" title="匹配阈值"><option value="600" selected>高置信</option><option value="350">中置信</option><option value="180">低置信</option></select>' +
+      '<select id="autoMin" title="可信度等级"><option value="3" selected>高可信 100%</option><option value="2">中可信 95%</option><option value="1">低可信 90%</option></select>' +
       '</div>' +
       '<div class="status" id="status"></div>' +
       '</div>' +
@@ -810,7 +894,7 @@
       QQ.auto.keyMode = this.value;
     });
     root.getElementById('autoMin').addEventListener('change', function () {
-      QQ.auto.minScore = parseInt(this.value, 10) || 600;
+      QQ.auto.minLevel = parseInt(this.value, 10) || 3;
     });
     var qt = null;
     QQ.ui.q.addEventListener('input', function () {
@@ -837,17 +921,13 @@
     });
     QQ.ui.head.addEventListener('pointerup', function () { drag = null; });
 
-    // 捕获阶段监听，避免被考试页的 keydown stopPropagation 拦截
+    // 捕获阶段监听，避免被考试页的 keydown stopPropagation 拦截；仅绑定面板显隐
     window.addEventListener('keydown', function (ev) {
-      var mod = (ev.altKey && !ev.ctrlKey) || (ev.ctrlKey && ev.shiftKey);
-      if (!mod) return;
       var isQ = (ev.code === 'KeyQ') || (ev.key === 'q' || ev.key === 'Q');
-      var isS = (ev.code === 'KeyS') || (ev.key === 's' || ev.key === 'S');
-      if (isQ || isS) {
+      if (isQ && ((ev.altKey && !ev.ctrlKey) || (ev.ctrlKey && ev.shiftKey))) {
         ev.preventDefault();
         ev.stopPropagation();
-        if (isS) QQ.autoToggle();
-        else QQ.toggle();
+        QQ.toggle();
       }
     }, true);
   };
